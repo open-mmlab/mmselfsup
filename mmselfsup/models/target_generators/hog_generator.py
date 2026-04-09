@@ -120,33 +120,88 @@ class HOGGenerator(BaseModule):
         return self._reshape(self.out)
 
     def generate_hog_image(self, hog_out: torch.Tensor) -> np.ndarray:
-        """Generate HOG image according to HOG features."""
-        assert hog_out.size(0) == 1 and hog_out.size(1) == 3, \
-            'Check the input batch size and the channcel number, only support'\
-            '"batch_size = 1".'
-        hog_image = np.zeros([self.h, self.w])
-        cell_gradient = np.array(hog_out.mean(dim=1).squeeze().detach().cpu())
-        cell_width = self.pool / 2
-        max_mag = np.array(cell_gradient).max()
-        angle_gap = 360 / self.nbins
+        """Generate HOG image according to HOG features.
 
-        for x in range(cell_gradient.shape[1]):
-            for y in range(cell_gradient.shape[2]):
-                cell_grad = cell_gradient[:, x, y]
-                cell_grad /= max_mag
-                angle = 0
-                for magnitude in cell_grad:
-                    angle_radian = math.radians(angle)
-                    x1 = int(x * self.pool +
-                             magnitude * cell_width * math.cos(angle_radian))
-                    y1 = int(y * self.pool +
-                             magnitude * cell_width * math.sin(angle_radian))
-                    x2 = int(x * self.pool -
-                             magnitude * cell_width * math.cos(angle_radian))
-                    y2 = int(y * self.pool -
-                             magnitude * cell_width * math.sin(angle_radian))
-                    magnitude = 0 if magnitude < 0 else magnitude
-                    cv2.line(hog_image, (y1, x1), (y2, x2),
-                             int(255 * math.sqrt(magnitude)))
-                    angle += angle_gap
-        return hog_image
+        Args:
+            hog_out (torch.Tensor): HOG features with shape
+                (1, C, nbins, H, W) as returned by :meth:`forward`.
+
+        Returns:
+            np.ndarray: Rendered HOG image of shape (H, W).
+        """
+        assert hog_out.size(0) == 1 and hog_out.size(1) == 3, \
+            'Check the input batch size and the channel number, only support'\
+            '"batch_size = 1".'
+        return generate_hog_image(hog_out, cell_size=self.pool)
+
+
+def generate_hog_image(hog_grid: torch.Tensor,
+                       image: np.ndarray = None,
+                       cell_size: int = 16) -> np.ndarray:
+    """Render a HOG visualisation from a grid of HOG features.
+
+    The function can either draw the orientation lines onto a blank canvas or
+    overlay them on top of a provided image.
+
+    Args:
+        hog_grid (torch.Tensor): HOG feature tensor of
+            shape (Channels, nbins, h, w).
+            The channels are averaged before rendering.
+        image (np.ndarray, optional): image of shape (H, W, C) or (H, W)
+            to overlay the HOG lines on.  When provided, cell_size is
+            inferred from the image dimensions and the HOG grid size.
+            Defaults to None.
+        cell_size (int): Side length (in pixels) of each HOG cell used when
+            no overlay image is supplied.  Defaults to 16.
+
+    Returns:
+        np.ndarray: Rendered HOG image.
+
+        * Shape (H, W, C) (uint8) when *image* is provided.
+        * Shape (H, W) (uint8) when drawn on a blank canvas.
+    """
+    _, nbins, h_grid, w_grid = hog_grid.shape
+
+    if image is not None:
+        pool = image.shape[0] // h_grid
+        if image.max() <= 1.0:
+            hog_image = (image * 255).astype(np.uint8)
+        else:
+            hog_image = image.astype(np.uint8)
+    else:
+        pool = cell_size
+        hog_image = np.zeros((h_grid * pool, w_grid * pool), dtype=np.uint8)
+
+    # Average over the channel dimension and move to CPU.
+    cell_gradient = hog_grid.mean(
+        dim=0).detach().cpu().numpy()  # (nbins, h, w)
+    cell_gradient = np.abs(cell_gradient)
+    cell_gradient = np.nan_to_num(cell_gradient, nan=0.0)
+
+    cell_half = pool // 2
+    max_mag = cell_gradient.max()
+    angle_gap = 180.0 / nbins  # HOG bins span [0°, 180°)
+
+    for x in range(h_grid):
+        for y in range(w_grid):
+            cell_grad = cell_gradient[:, x, y] / (max_mag + 1e-8)
+            for i, magnitude in enumerate(cell_grad):
+                if magnitude < 0.01:
+                    continue
+                # +90° so lines are drawn along the edge directions
+                angle_radian = math.radians(i * angle_gap + 90)
+                cos_a = math.cos(angle_radian)
+                sin_a = math.sin(angle_radian)
+                cx = x * pool + cell_half
+                cy = y * pool + cell_half
+                x1 = cx + int(magnitude * cell_half * cos_a)
+                y1 = cy + int(magnitude * cell_half * sin_a)
+                x2 = cx - int(magnitude * cell_half * cos_a)
+                y2 = cy - int(magnitude * cell_half * sin_a)
+                intensity = int(255 * math.sqrt(magnitude))
+
+                color = intensity if hog_image.ndim == 2 else (
+                    intensity, ) * hog_image.shape[2]
+                cv2.line(
+                    hog_image, (y1, x1), (y2, x2), color=color, thickness=1)
+    return hog_image
